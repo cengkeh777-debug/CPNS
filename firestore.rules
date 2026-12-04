@@ -1,0 +1,172 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isValidModuleId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+    function isBootstrapAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'cengkeh777@gmail.com';
+    }
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'cengkeh777@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Entity Validators
+    function isValidCandidateProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'targetInstansi', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && (!('targetInstansi' in data) || (data.targetInstansi is string && data.targetInstansi.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLearningProgress(data, userId, moduleId) {
+      return data.keys().hasAll(['userId', 'moduleId', 'category', 'completed', 'masteryScore', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'moduleId', 'category', 'completed', 'masteryScore', 'updatedAt'])
+        && data.userId is string && data.userId == userId && isValidId(data.userId)
+        && data.moduleId is string && data.moduleId == moduleId && isValidModuleId(data.moduleId)
+        && data.category is string && data.category in ['TWK', 'TIU', 'TKP']
+        && data.completed is bool
+        && (data.masteryScore is int || data.masteryScore is float)
+        && data.masteryScore >= 0 && data.masteryScore <= 100
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCatResult(data, userId) {
+      return data.keys().hasAll([
+        'userId', 'mode', 'totalQuestions', 'twkScore', 'tiuScore',
+        'tkpScore', 'totalScore', 'passed', 'durationSeconds', 'createdAt'
+      ])
+        && data.keys().hasOnly([
+          'userId', 'mode', 'totalQuestions', 'twkScore', 'tiuScore',
+          'tkpScore', 'totalScore', 'passed', 'durationSeconds', 'createdAt'
+        ])
+        && data.userId is string && data.userId == userId && isValidId(data.userId)
+        && data.mode is string && data.mode in ['mini', 'medium', 'full']
+        && (data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 200)
+        && ((data.twkScore is int || data.twkScore is float) && data.twkScore >= 0 && data.twkScore <= 250)
+        && ((data.tiuScore is int || data.tiuScore is float) && data.tiuScore >= 0 && data.tiuScore <= 250)
+        && ((data.tkpScore is int || data.tkpScore is float) && data.tkpScore >= 0 && data.tkpScore <= 300)
+        && ((data.totalScore is int || data.totalScore is float) && data.totalScore >= 0 && data.totalScore <= 800)
+        && data.passed is bool
+        && (data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 14400)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.createdAt is timestamp;
+    }
+
+    // Connection test check path (read-only ping)
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Admins Registry
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrapAdmin();
+      allow create: if isValidId(userId) && isAdmin()
+        && isValidAdminRecord(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Candidate Profiles & Subcollections
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrapAdmin();
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidCandidateProfile(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidCandidateProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'targetInstansi', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Learning Progress Subcollection (Master Gate checks parent /users/{userId})
+      match /progress/{moduleId} {
+        allow get: if isValidId(userId) && isValidModuleId(moduleId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerifiedUser() && (
+          resource.data.userId == request.auth.uid || isBootstrapAdmin()
+        );
+        allow create: if isValidId(userId) && isValidModuleId(moduleId)
+          && isOwner(userId)
+          && isValidLearningProgress(incoming(), userId, moduleId)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId) && isValidModuleId(moduleId)
+          && isValidLearningProgress(incoming(), userId, moduleId)
+          && incoming().userId == existing().userId
+          && incoming().moduleId == existing().moduleId
+          && incoming().category == existing().category
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'masteryScore', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidModuleId(moduleId) && (isOwner(userId) || isAdmin());
+      }
+
+      // CAT Examination Results Subcollection (Immutable after creation for candidates)
+      match /catResults/{resultId} {
+        allow get: if isValidId(userId) && isValidId(resultId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerifiedUser() && (
+          resource.data.userId == request.auth.uid || isBootstrapAdmin()
+        );
+        allow create: if isValidId(userId) && isValidId(resultId)
+          && isOwner(userId)
+          && isValidCatResult(incoming(), userId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(resultId) && isAdmin();
+      }
+    }
+  }
+}

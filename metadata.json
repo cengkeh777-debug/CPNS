@@ -1,0 +1,6 @@
+{
+  "name": "CPNS Master AI",
+  "description": "Platform belajar CPNS SKD gratis untuk semua peserta: materi TWK, TIU, TKP, arsip soal publik, latihan AI, simulasi CAT, analisis hasil, dan AI Tutor dengan kendali kuota.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
